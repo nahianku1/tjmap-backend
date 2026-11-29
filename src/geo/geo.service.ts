@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
+import { DatabaseService, type QueryExecutor } from '../database/database.service';
 import { guardDuplicate } from '../database/pg-errors';
 import { releaseLinkCores, type DeviceLinkRow } from '../database/link-core-release';
 import { TjService } from '../tj/tj.service';
@@ -101,34 +101,35 @@ const DISTRICT_SELECT = `
   SELECT d.id, d.code, d.name, d.description, d.created_at, d.updated_at,
          COALESCE(s.area_count, 0) AS area_count,
          COALESCE(s.sub_area_count, 0) AS sub_area_count,
-         COALESCE(s.tj_count, 0) AS tj_count,
+         COALESCE(tj_stats.tj_count, 0) AS tj_count,
          COALESCE(s.olt_count, 0) AS olt_count,
          COALESCE(s.onu_count, 0) AS onu_count,
-         COALESCE(s.cut_count, 0) AS cut_count,
+         COALESCE(tj_stats.cut_count, 0) AS cut_count,
          COALESCE(s.cut_link_count, 0) AS cut_link_count,
          COALESCE(s.link_count, 0) AS link_count,
-         s.min_lat, s.max_lat, s.min_lng, s.max_lng
+         tj_stats.min_lat, tj_stats.max_lat, tj_stats.min_lng, tj_stats.max_lng
   FROM districts d
+  LEFT JOIN LATERAL (
+    SELECT
+      count(*)::int AS tj_count,
+      count(*) FILTER (WHERE t.is_cut)::int AS cut_count,
+      min(ST_Y(t.location::geometry)) AS min_lat,
+      max(ST_Y(t.location::geometry)) AS max_lat,
+      min(ST_X(t.location::geometry)) AS min_lng,
+      max(ST_X(t.location::geometry)) AS max_lng
+    FROM tjs t
+    JOIN areas a ON a.id = t.area_id
+    WHERE a.district_id = d.id
+  ) tj_stats ON true
   LEFT JOIN LATERAL (
     SELECT
       (SELECT count(*) FROM areas a WHERE a.district_id = d.id)::int AS area_count,
       (SELECT count(*) FROM sub_areas sa JOIN areas a ON a.id = sa.area_id
         WHERE a.district_id = d.id)::int AS sub_area_count,
-      (SELECT count(*) FROM tjs t JOIN areas a ON a.id = t.area_id WHERE a.district_id = d.id)::int AS tj_count,
       (SELECT count(*) FROM olts o JOIN areas a ON a.id = o.area_id WHERE a.district_id = d.id)::int AS olt_count,
       (SELECT count(*) FROM onus n JOIN areas a ON a.id = n.area_id WHERE a.district_id = d.id)::int AS onu_count,
-      (SELECT count(*) FROM tjs t JOIN areas a ON a.id = t.area_id
-        WHERE a.district_id = d.id AND t.is_cut)::int AS cut_count,
       ${linkCountSql('district', true)} AS cut_link_count,
-      ${linkCountSql('district')} AS link_count,
-      (SELECT min(ST_Y(t.location::geometry)) FROM tjs t JOIN areas a ON a.id = t.area_id
-        WHERE a.district_id = d.id) AS min_lat,
-      (SELECT max(ST_Y(t.location::geometry)) FROM tjs t JOIN areas a ON a.id = t.area_id
-        WHERE a.district_id = d.id) AS max_lat,
-      (SELECT min(ST_X(t.location::geometry)) FROM tjs t JOIN areas a ON a.id = t.area_id
-        WHERE a.district_id = d.id) AS min_lng,
-      (SELECT max(ST_X(t.location::geometry)) FROM tjs t JOIN areas a ON a.id = t.area_id
-        WHERE a.district_id = d.id) AS max_lng
+      ${linkCountSql('district')} AS link_count
   ) s ON true
 `;
 
@@ -136,28 +137,33 @@ const AREA_SELECT = `
   SELECT a.id, a.district_id, a.code, a.name, a.description, a.created_at, a.updated_at,
          d.code AS district_code, d.name AS district_name,
          COALESCE(s.sub_area_count, 0) AS sub_area_count,
-         COALESCE(s.tj_count, 0) AS tj_count,
+         COALESCE(tj_stats.tj_count, 0) AS tj_count,
          COALESCE(s.olt_count, 0) AS olt_count,
          COALESCE(s.onu_count, 0) AS onu_count,
-         COALESCE(s.cut_count, 0) AS cut_count,
+         COALESCE(tj_stats.cut_count, 0) AS cut_count,
          COALESCE(s.cut_link_count, 0) AS cut_link_count,
          COALESCE(s.link_count, 0) AS link_count,
-         s.min_lat, s.max_lat, s.min_lng, s.max_lng
+         tj_stats.min_lat, tj_stats.max_lat, tj_stats.min_lng, tj_stats.max_lng
   FROM areas a
   JOIN districts d ON d.id = a.district_id
   LEFT JOIN LATERAL (
     SELECT
+      count(*)::int AS tj_count,
+      count(*) FILTER (WHERE t.is_cut)::int AS cut_count,
+      min(ST_Y(t.location::geometry)) AS min_lat,
+      max(ST_Y(t.location::geometry)) AS max_lat,
+      min(ST_X(t.location::geometry)) AS min_lng,
+      max(ST_X(t.location::geometry)) AS max_lng
+    FROM tjs t
+    WHERE t.area_id = a.id
+  ) tj_stats ON true
+  LEFT JOIN LATERAL (
+    SELECT
       (SELECT count(*) FROM sub_areas s WHERE s.area_id = a.id)::int AS sub_area_count,
-      (SELECT count(*) FROM tjs t WHERE t.area_id = a.id)::int AS tj_count,
       (SELECT count(*) FROM olts o WHERE o.area_id = a.id)::int AS olt_count,
       (SELECT count(*) FROM onus n WHERE n.area_id = a.id)::int AS onu_count,
-      (SELECT count(*) FROM tjs t WHERE t.area_id = a.id AND t.is_cut)::int AS cut_count,
       ${linkCountSql('area', true)} AS cut_link_count,
-      ${linkCountSql('area')} AS link_count,
-      (SELECT min(ST_Y(t.location::geometry)) FROM tjs t WHERE t.area_id = a.id) AS min_lat,
-      (SELECT max(ST_Y(t.location::geometry)) FROM tjs t WHERE t.area_id = a.id) AS max_lat,
-      (SELECT min(ST_X(t.location::geometry)) FROM tjs t WHERE t.area_id = a.id) AS min_lng,
-      (SELECT max(ST_X(t.location::geometry)) FROM tjs t WHERE t.area_id = a.id) AS max_lng
+      ${linkCountSql('area')} AS link_count
   ) s ON true
 `;
 
@@ -404,44 +410,48 @@ export class GeoService {
   }
 
   async removeSubArea(id: string) {
-    const exists = await this.db.query<{ id: string }>('SELECT id FROM sub_areas WHERE id = $1', [id]);
-    if (exists.length === 0) throw new NotFoundException('Sub-area not found');
-    return this.removeSubAreaCascade(id);
+    return this.db.transaction(async (tx) => {
+      const exists = await tx.query<{ id: string }>('SELECT id FROM sub_areas WHERE id = $1', [id]);
+      if (exists.length === 0) throw new NotFoundException('Sub-area not found');
+      return this.removeSubAreaCascade(tx, id);
+    });
   }
 
   /** Deletes every sub-area filed under an area, devices and links included. */
   async removeSubAreas(areaId: string) {
-    const area = await this.db.query<{ id: string }>('SELECT id FROM areas WHERE id = $1', [areaId]);
-    if (area.length === 0) throw new NotFoundException('Area not found');
-    const ids = (
-      await this.db.query<{ id: string }>('SELECT id FROM sub_areas WHERE area_id = $1', [areaId])
-    ).map((row) => row.id);
+    return this.db.transaction(async (tx) => {
+      const area = await tx.query<{ id: string }>('SELECT id FROM areas WHERE id = $1', [areaId]);
+      if (area.length === 0) throw new NotFoundException('Area not found');
+      const ids = (
+        await tx.query<{ id: string }>('SELECT id FROM sub_areas WHERE area_id = $1', [areaId])
+      ).map((row) => row.id);
 
-    const removed = { tjs: 0, olts: 0, onus: 0, links: 0 };
-    for (const id of ids) {
-      const result = await this.removeSubAreaCascade(id);
-      removed.tjs += result.removed.tjs;
-      removed.olts += result.removed.olts;
-      removed.onus += result.removed.onus;
-      removed.links += result.removed.links;
-    }
-    return { ok: true, areaId, subAreas: ids.length, removed };
+      const removed = { tjs: 0, olts: 0, onus: 0, links: 0 };
+      for (const id of ids) {
+        const result = await this.removeSubAreaCascade(tx, id);
+        removed.tjs += result.removed.tjs;
+        removed.olts += result.removed.olts;
+        removed.onus += result.removed.onus;
+        removed.links += result.removed.links;
+      }
+      return { ok: true, areaId, subAreas: ids.length, removed };
+    });
   }
 
-  private async removeSubAreaCascade(id: string) {
+  private async removeSubAreaCascade(db: QueryExecutor, id: string) {
     const tjIds = (
-      await this.db.query<{ id: string }>('SELECT id FROM tjs WHERE sub_area_id = $1', [id])
+      await db.query<{ id: string }>('SELECT id FROM tjs WHERE sub_area_id = $1', [id])
     ).map((row) => row.id);
     const oltIds = (
-      await this.db.query<{ id: string }>('SELECT id FROM olts WHERE sub_area_id = $1', [id])
+      await db.query<{ id: string }>('SELECT id FROM olts WHERE sub_area_id = $1', [id])
     ).map((row) => row.id);
     const onuIds = (
-      await this.db.query<{ id: string }>('SELECT id FROM onus WHERE sub_area_id = $1', [id])
+      await db.query<{ id: string }>('SELECT id FROM onus WHERE sub_area_id = $1', [id])
     ).map((row) => row.id);
 
     // Links filed here go too, including any that reach devices outside the
     // sub-area, so their ports are freed on the devices that survive.
-    const links = await this.db.query<DeviceLinkRow>(
+    const links = await db.query<DeviceLinkRow>(
       `SELECT id, from_tj_id, from_olt_id, from_onu_id, to_tj_id, to_olt_id, to_onu_id
          FROM tj_links
         WHERE sub_area_id = $1
@@ -451,17 +461,17 @@ export class GeoService {
       [id, tjIds, oltIds, onuIds],
     );
     if (links.length > 0) {
-      await this.db.query('DELETE FROM tj_links WHERE id = ANY($1::uuid[])', [
+      await db.query('DELETE FROM tj_links WHERE id = ANY($1::uuid[])', [
         links.map((link) => link.id),
       ]);
     }
 
-    await this.db.query('DELETE FROM tjs WHERE sub_area_id = $1', [id]);
-    await this.db.query('DELETE FROM olts WHERE sub_area_id = $1', [id]);
-    await this.db.query('DELETE FROM onus WHERE sub_area_id = $1', [id]);
-    await this.db.query('DELETE FROM sub_areas WHERE id = $1', [id]);
+    await db.query('DELETE FROM tjs WHERE sub_area_id = $1', [id]);
+    await db.query('DELETE FROM olts WHERE sub_area_id = $1', [id]);
+    await db.query('DELETE FROM onus WHERE sub_area_id = $1', [id]);
+    await db.query('DELETE FROM sub_areas WHERE id = $1', [id]);
 
-    await releaseLinkCores(this.db, links);
+    await releaseLinkCores(db, links);
 
     return {
       ok: true,

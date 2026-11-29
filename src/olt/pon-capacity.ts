@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
+import type { QueryExecutor } from '../database/database.service';
 
 /**
  * ONUs one PON port can serve, by the cabinet's PON technology. These are the
@@ -223,6 +223,35 @@ export function linkShapeFromRow(row: LinkDbRow): PonLinkShape {
   };
 }
 
+interface LinkAdjacency {
+  byOlt: Map<string, { link: PonLinkShape; side: Side }[]>;
+  byTj: Map<string, { link: PonLinkShape; side: Side }[]>;
+}
+
+function buildLinkAdjacency(links: PonLinkShape[]): LinkAdjacency {
+  const byOlt = new Map<string, { link: PonLinkShape; side: Side }[]>();
+  const byTj = new Map<string, { link: PonLinkShape; side: Side }[]>();
+  const push = (
+    map: Map<string, { link: PonLinkShape; side: Side }[]>,
+    id: string,
+    entry: { link: PonLinkShape; side: Side },
+  ) => {
+    const list = map.get(id);
+    if (list) list.push(entry);
+    else map.set(id, [entry]);
+  };
+
+  for (const link of links) {
+    for (const side of ['from', 'to'] as Side[]) {
+      const endpoint = endpointAt(link, side);
+      if (!endpoint) continue;
+      if (endpoint.kind === 'olt') push(byOlt, endpoint.id, { link, side });
+      else if (endpoint.kind === 'tj') push(byTj, endpoint.id, { link, side });
+    }
+  }
+  return { byOlt, byTj };
+}
+
 /**
  * Walks downstream from one PON port: the span patched to the port feeds the
  * joint at its far end, a splitter there hands light to its legs, and every
@@ -232,7 +261,7 @@ export function linkShapeFromRow(row: LinkDbRow): PonLinkShape {
 function reachableFromPort(
   olt: PonOltShape,
   portLabel: string,
-  links: PonLinkShape[],
+  adjacency: LinkAdjacency,
   tjs: Map<string, PonTjShape>,
 ): { onuIds: Set<string>; tjIds: Set<string> } {
   const onuIds = new Set<string>();
@@ -242,18 +271,15 @@ function reachableFromPort(
   const primary = olt.primaryPort?.trim().toLowerCase() ?? '';
 
   const queue: { link: PonLinkShape; side: Side }[] = [];
-  for (const link of links) {
-    for (const side of ['from', 'to'] as Side[]) {
-      const endpoint = endpointAt(link, side);
-      if (!endpoint || endpoint.kind !== 'olt' || endpoint.id !== olt.id) continue;
-      const labels = localCores(link, side);
-      const patched = labels.length > 0 ? labels.includes(port) : port === primary;
-      if (patched) queue.push({ link, side });
-    }
+  for (const { link, side } of adjacency.byOlt.get(olt.id) ?? []) {
+    const labels = localCores(link, side);
+    const patched = labels.length > 0 ? labels.includes(port) : port === primary;
+    if (patched) queue.push({ link, side });
   }
 
-  while (queue.length > 0) {
-    const { link, side } = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const { link, side } = queue[head++];
     const outer: Side = side === 'from' ? 'to' : 'from';
     const endpoint = endpointAt(link, outer);
     if (!endpoint) continue;
@@ -282,15 +308,11 @@ function reachableFromPort(
       splitter.legs.forEach((leg) => reachable.add(leg.trim().toLowerCase()));
     }
 
-    for (const next of links) {
+    for (const { link: next, side: nextSide } of adjacency.byTj.get(endpoint.id) ?? []) {
       if (next.id === link.id) continue;
-      for (const nextSide of ['from', 'to'] as Side[]) {
-        const at = endpointAt(next, nextSide);
-        if (!at || at.kind !== 'tj' || at.id !== endpoint.id) continue;
-        const labels = localCores(next, nextSide);
-        const matches = labels.length === 0 || labels.some((label) => reachable.has(label));
-        if (matches) queue.push({ link: next, side: nextSide });
-      }
+      const labels = localCores(next, nextSide);
+      const matches = labels.length === 0 || labels.some((label) => reachable.has(label));
+      if (matches) queue.push({ link: next, side: nextSide });
     }
   }
 
@@ -304,11 +326,12 @@ export function computePonPortLoads(
   links: PonLinkShape[],
 ): PonPortLoad[] {
   const tjMap = new Map(tjs.map((tj) => [tj.id, tj]));
+  const adjacency = buildLinkAdjacency(links);
   const loads: PonPortLoad[] = [];
   for (const olt of olts) {
     const capacity = ponOnuCapacity(olt.oltType);
     for (const port of olt.ports) {
-      const { onuIds, tjIds } = reachableFromPort(olt, port.label, links, tjMap);
+      const { onuIds, tjIds } = reachableFromPort(olt, port.label, adjacency, tjMap);
       loads.push({
         oltId: olt.id,
         oltCode: olt.code,
@@ -332,7 +355,7 @@ interface Topology {
   links: PonLinkShape[];
 }
 
-async function loadTopology(db: DatabaseService): Promise<Topology> {
+async function loadTopology(db: QueryExecutor): Promise<Topology> {
   const [oltRows, tjRows, linkRows] = await Promise.all([
     db.query<OltDbRow>(OLT_SELECT),
     db.query<TjDbRow>(TJ_SELECT),
@@ -351,7 +374,7 @@ async function loadTopology(db: DatabaseService): Promise<Topology> {
  * subscribers a port actually serves.
  */
 export async function ponOnuUsage(
-  db: DatabaseService,
+  db: QueryExecutor,
   oltIds?: string[],
 ): Promise<Map<string, Map<string, number>>> {
   const usage = new Map<string, Map<string, number>>();
@@ -393,9 +416,24 @@ function portKey(load: PonPortLoad): string {
   return `${load.oltId}|${load.portLabel.trim().toLowerCase()}`;
 }
 
+/** Map of every served ONU id to the PON port currently serving it (computed in one pass). */
+export async function onuServingPortMap(
+  db: QueryExecutor,
+): Promise<Map<string, PonPortLoad>> {
+  const topology = await loadTopology(db);
+  const loads = computePonPortLoads(topology.olts, topology.tjs, topology.links);
+  const map = new Map<string, PonPortLoad>();
+  for (const load of loads) {
+    for (const onuId of load.onuIds) {
+      if (!map.has(onuId)) map.set(onuId, load);
+    }
+  }
+  return map;
+}
+
 /** The PON port that currently serves an ONU, if it is patched into a tree. */
 export async function onuServingPort(
-  db: DatabaseService,
+  db: QueryExecutor,
   onuId: string,
 ): Promise<PonPortLoad | null> {
   const topology = await loadTopology(db);
@@ -405,7 +443,7 @@ export async function onuServingPort(
 
 /** PON port loads for a single cabinet, VLAN ids included. */
 export async function ponLoadsForOlt(
-  db: DatabaseService,
+  db: QueryExecutor,
   oltId: string,
 ): Promise<PonPortLoad[]> {
   const topology = await loadTopology(db);
@@ -422,7 +460,7 @@ export async function ponLoadsForOlt(
  * a port are checked, so pre-existing mismatches elsewhere never block edits.
  */
 export async function assertPonAssignment(
-  db: DatabaseService,
+  db: QueryExecutor,
   candidate: PonLinkShape,
 ): Promise<void> {
   const topology = await loadTopology(db);

@@ -22,7 +22,7 @@ export class OltController {
   constructor(private readonly olts: OltService) {}
 
   @Get()
-  list(@Query('areaId') areaId?: string) {
+  list(@Query('areaId', new ParseUUIDPipe({ optional: true })) areaId?: string) {
     return this.olts.list(areaId);
   }
 

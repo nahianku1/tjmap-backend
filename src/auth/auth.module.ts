@@ -3,6 +3,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard, RolesGuard } from './auth.guard';
+import { RateLimitGuard } from './rate-limit.guard';
 import { config } from '../config';
 
 @Global()
@@ -14,7 +15,7 @@ import { config } from '../config';
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtAuthGuard, RolesGuard],
-  exports: [AuthService, JwtAuthGuard, RolesGuard, JwtModule],
+  providers: [AuthService, JwtAuthGuard, RolesGuard, RateLimitGuard],
+  exports: [AuthService, JwtAuthGuard, RolesGuard, RateLimitGuard, JwtModule],
 })
 export class AuthModule {}

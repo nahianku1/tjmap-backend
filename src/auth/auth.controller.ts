@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   Param,
@@ -25,6 +26,7 @@ import {
   UpdateUserDto,
 } from './auth.dto';
 import { AuthenticatedRequest, JwtAuthGuard, RolesGuard } from './auth.guard';
+import { RateLimit, RateLimitGuard } from './rate-limit.guard';
 import { Roles } from './roles.decorator';
 import { config } from '../config';
 
@@ -40,7 +42,8 @@ export class AuthController {
 
   @Post('me/password')
   @HttpCode(200)
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RateLimitGuard)
+  @RateLimit(10, 60_000)
   async changePassword(@Req() req: AuthenticatedRequest, @Body() dto: ChangePasswordDto) {
     await this.auth.changePassword(req.user!.id, dto);
     return { ok: true };
@@ -95,6 +98,8 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(200)
+  @UseGuards(RateLimitGuard)
+  @RateLimit(20, 60_000)
   async login(@Body() dto: LoginDto, @Res({ passthrough: true }) res: Response) {
     const session = await this.auth.login(dto);
     this.setSessionCookies(res, session);
@@ -103,12 +108,18 @@ export class AuthController {
 
   @Post('refresh')
   @HttpCode(200)
+  @UseGuards(RateLimitGuard)
+  @RateLimit(60, 60_000)
   async refresh(
     @Req() req: Request,
     @Body() dto: RefreshDto,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const token = req.cookies?.[config.refreshCookieName] ?? dto?.refreshToken;
+    const cookieToken = req.cookies?.[config.refreshCookieName];
+    if (cookieToken && !dto?.refreshToken) {
+      this.assertCookieCsrfSafe(req);
+    }
+    const token = cookieToken ?? dto?.refreshToken;
     if (!token) {
       throw new UnauthorizedException('No active session');
     }
@@ -119,8 +130,16 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(200)
-  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    await this.auth.logout(req.cookies?.[config.refreshCookieName]);
+  async logout(
+    @Req() req: Request,
+    @Body() dto: RefreshDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const cookieToken = req.cookies?.[config.refreshCookieName];
+    if (cookieToken) {
+      this.assertCookieCsrfSafe(req);
+    }
+    await this.auth.logout(cookieToken ?? dto?.refreshToken);
     res.clearCookie(config.refreshCookieName, this.cookieOptions());
     res.clearCookie(config.accessCookieName, this.cookieOptions());
     return { ok: true };
@@ -130,6 +149,18 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   async me(@Req() req: AuthenticatedRequest) {
     return this.auth.me(req.user!.id);
+  }
+
+  /** Prevents cross-site simple POSTs from refreshing or ending a cookie session. */
+  private assertCookieCsrfSafe(req: Request): void {
+    const origin = req.headers.origin;
+    if (origin && !config.corsOrigins.includes(origin)) {
+      throw new ForbiddenException('Cross-site request rejected');
+    }
+    const requestedWith = req.headers['x-requested-with'];
+    if (!requestedWith && !origin) {
+      throw new ForbiddenException('Missing request verification header');
+    }
   }
 
   /** Both tokens live in httpOnly cookies: the access one expires with its JWT, the

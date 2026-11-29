@@ -176,6 +176,8 @@ ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS to_olt_id uuid REFERENCES olts(id)
 ALTER TABLE tj_links ALTER COLUMN from_tj_id DROP NOT NULL;
 ALTER TABLE tj_links ALTER COLUMN to_tj_id DROP NOT NULL;
 ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS cores jsonb NOT NULL DEFAULT '[]'::jsonb;
+-- Multi-tube cables record how many cores each tube carries, in cable order.
+ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS tube_sizes jsonb NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS tj_links_from_olt_idx ON tj_links (from_olt_id);
 CREATE INDEX IF NOT EXISTS tj_links_to_olt_idx ON tj_links (to_olt_id);
 -- Hand-drawn duct route: intermediate waypoints between the two devices.
@@ -183,6 +185,11 @@ ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS path jsonb NOT NULL DEFAULT '[]'::
 -- Placement zone the span is filed under (purely organisational).
 ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS sub_area_id uuid REFERENCES sub_areas(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS tj_links_sub_area_idx ON tj_links (sub_area_id);
+-- Area the span is filed under; with the sub-area it scopes the fibre ID.
+ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS area_id uuid REFERENCES areas(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS tj_links_area_idx ON tj_links (area_id);
+ALTER TABLE olts ADD COLUMN IF NOT EXISTS olt_type text NOT NULL DEFAULT 'gpon';
+ALTER TABLE olts ADD COLUMN IF NOT EXISTS brand text;
 
 CREATE TABLE IF NOT EXISTS onus (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -283,12 +290,14 @@ ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS to_onu_id uuid REFERENCES onus(id)
 CREATE INDEX IF NOT EXISTS tj_links_from_onu_idx ON tj_links (from_onu_id);
 CREATE INDEX IF NOT EXISTS tj_links_to_onu_idx ON tj_links (to_onu_id);
 
--- Every fibre span carries its own ID across the whole network; the service
--- layer reports conflicts first, the index enforces it for every write.
-DO $$
-BEGIN
-  CREATE UNIQUE INDEX IF NOT EXISTS tj_links_fibre_id_unique
-    ON tj_links (lower(fibre_id)) WHERE fibre_id IS NOT NULL AND fibre_id <> '';
-EXCEPTION WHEN unique_violation THEN
-  RAISE NOTICE 'tj_links_fibre_id_unique not created: existing duplicate fibre IDs';
-END $$;
+-- A fibre ID labels a cable, and one cable is often drawn as several links,
+-- so links never need a unique fibre ID — not even inside one area/sub-area.
+-- Earlier schema versions enforced a global or per-area/sub-area index; drop
+-- both so repeated IDs save cleanly.
+DROP INDEX IF EXISTS tj_links_fibre_id_unique;
+DROP INDEX IF EXISTS tj_links_fibre_id_scoped_unique;
+
+CREATE INDEX IF NOT EXISTS onus_username_lower_idx ON onus (lower(username));
+CREATE INDEX IF NOT EXISTS onus_vlan_idx ON onus (vlan_id) WHERE vlan_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tj_links_status_idx ON tj_links (status);
+CREATE INDEX IF NOT EXISTS refresh_tokens_expires_idx ON refresh_tokens (expires_at);

@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
-import type { DatabaseService } from '../database/database.service';
+import type { QueryExecutor } from '../database/database.service';
 import { locationLabel, type DeviceLocation } from '../database/device-codes';
-import { onuServingPort, ponLoadsForOlt } from '../olt/pon-capacity';
+import { onuServingPort, onuServingPortMap, ponLoadsForOlt } from '../olt/pon-capacity';
 
 /**
  * Service VLAN range handed out to subscribers. Real PON deployments keep the
@@ -24,7 +24,7 @@ const OLT_LOCATION_JOINS = `
    LEFT JOIN sub_areas sa ON sa.id = o.sub_area_id`;
 
 /** Every VLAN id carried by an OLT PON or ethernet port, keyed by the id. */
-async function oltPortVlans(db: DatabaseService): Promise<Map<number, PortVlanCarrier>> {
+async function oltPortVlans(db: QueryExecutor): Promise<Map<number, PortVlanCarrier>> {
   const rows = await db.query<{
     vlan: number;
     olt_id: string;
@@ -76,22 +76,22 @@ async function oltPortVlans(db: DatabaseService): Promise<Map<number, PortVlanCa
  * VLANs carried by OLT PON/ethernet ports are treated as taken too.
  */
 export async function assignServiceVlan(
-  db: DatabaseService,
+  db: QueryExecutor,
   onuId: string,
 ): Promise<number | null> {
   const rows = await db.query<{ vlan_id: number }>(
-    `UPDATE onus target
+    `WITH port_vlans AS (
+       SELECT DISTINCT (port->>'vlanId')::int AS vlan
+         FROM olts o, jsonb_array_elements(o.pon_ports || o.ethernet_ports) AS port
+        WHERE COALESCE(port->>'vlanId', '') ~ '^[0-9]{1,4}$'
+     )
+     UPDATE onus target
         SET vlan_id = pool.vlan, updated_at = now()
        FROM (
          SELECT candidate.vlan
            FROM generate_series($1::int, $2::int) AS candidate(vlan)
           WHERE NOT EXISTS (SELECT 1 FROM onus taken WHERE taken.vlan_id = candidate.vlan)
-            AND NOT EXISTS (
-              SELECT 1
-                FROM olts o, jsonb_array_elements(o.pon_ports || o.ethernet_ports) AS port
-               WHERE COALESCE(port->>'vlanId', '') ~ '^[0-9]{1,4}$'
-                 AND (port->>'vlanId')::int = candidate.vlan
-            )
+            AND NOT EXISTS (SELECT 1 FROM port_vlans pv WHERE pv.vlan = candidate.vlan)
           ORDER BY candidate.vlan
           LIMIT 1
        ) AS pool
@@ -120,7 +120,7 @@ export async function assignServiceVlan(
  * segment keeps or receives a unique pool VLAN.
  */
 export async function syncOnuPonVlan(
-  db: DatabaseService,
+  db: QueryExecutor,
   onuId: string,
 ): Promise<number | null> {
   const port = await onuServingPort(db, onuId);
@@ -147,7 +147,7 @@ export async function syncOnuPonVlan(
 }
 
 /** Pushes each VLAN-bearing PON port's id onto the ONUs it serves. */
-export async function syncOltPonVlans(db: DatabaseService, oltId: string): Promise<void> {
+export async function syncOltPonVlans(db: QueryExecutor, oltId: string): Promise<void> {
   const loads = await ponLoadsForOlt(db, oltId);
   for (const load of loads) {
     if (load.vlanId == null || load.onuIds.length === 0) continue;
@@ -166,7 +166,7 @@ export async function syncOltPonVlans(db: DatabaseService, oltId: string): Promi
  * conflict with themselves.
  */
 export async function assertPortVlansAvailable(
-  db: DatabaseService,
+  db: QueryExecutor,
   vlanIds: number[],
   excludeOltId?: string,
 ): Promise<void> {
@@ -208,13 +208,16 @@ export async function assertPortVlansAvailable(
       WHERE u.vlan_id = ANY($1::int[])`,
     [wanted],
   );
-  for (const row of taken) {
-    const port = await onuServingPort(db, row.id);
-    // ONUs downstream of a port carrying this id share it legitimately.
-    if (port?.vlanId === Number(row.vlan_id)) continue;
-    throw new BadRequestException(
-      `VLAN ${row.vlan_id} is already assigned to ONU ${row.username}${locationLabel(row)}.`,
-    );
+  if (taken.length > 0) {
+    const servingPorts = await onuServingPortMap(db);
+    for (const row of taken) {
+      const port = servingPorts.get(row.id);
+      // ONUs downstream of a port carrying this id share it legitimately.
+      if (port?.vlanId === Number(row.vlan_id)) continue;
+      throw new BadRequestException(
+        `VLAN ${row.vlan_id} is already assigned to ONU ${row.username}${locationLabel(row)}.`,
+      );
+    }
   }
 }
 
@@ -225,7 +228,7 @@ export async function assertPortVlansAvailable(
  * ONUs that port actually serves.
  */
 export async function assertVlanAvailable(
-  db: DatabaseService,
+  db: QueryExecutor,
   vlanId: number,
   excludeOnuId?: string,
 ): Promise<void> {
@@ -245,8 +248,9 @@ export async function assertVlanAvailable(
         AND ($2::uuid IS NULL OR u.id <> $2::uuid)`,
     [vlanId, excludeOnuId ?? null],
   );
+  const servingPorts = rows.length > 0 ? await onuServingPortMap(db) : null;
   for (const row of rows) {
-    const port = await onuServingPort(db, row.id);
+    const port = servingPorts?.get(row.id);
     if (port?.vlanId === vlanId) continue;
     throw new BadRequestException(
       `VLAN ${vlanId} is already assigned to ONU ${row.username}${locationLabel(row)}.`,
@@ -255,7 +259,9 @@ export async function assertVlanAvailable(
 
   const carrier = (await oltPortVlans(db)).get(vlanId);
   if (carrier) {
-    const targetPort = excludeOnuId ? await onuServingPort(db, excludeOnuId) : null;
+    const targetPort = excludeOnuId
+      ? (servingPorts?.get(excludeOnuId) ?? (await onuServingPort(db, excludeOnuId)))
+      : null;
     if (targetPort?.vlanId !== vlanId) {
       throw new BadRequestException(
         `VLAN ${vlanId} is the service VLAN of ${carrier.oltCode} ${carrier.kind} port ${carrier.portLabel}${locationLabel(carrier)}.`,

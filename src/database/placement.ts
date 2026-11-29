@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import type { DatabaseService } from './database.service';
+import type { QueryExecutor } from './database.service';
 
 /**
  * Devices live in a service area and may also be filed under one of its
@@ -7,7 +7,7 @@ import type { DatabaseService } from './database.service';
  * assignments can never disagree.
  */
 export async function resolvePlacement(
-  db: DatabaseService,
+  db: QueryExecutor,
   areaId: string | null | undefined,
   subAreaId: string | null | undefined,
 ): Promise<{ areaId: string | null; subAreaId: string | null }> {
@@ -29,7 +29,7 @@ export async function resolvePlacement(
 
 /** Links are filed under a sub-area without changing their endpoint devices. */
 export async function assertSubArea(
-  db: DatabaseService,
+  db: QueryExecutor,
   subAreaId: string | null | undefined,
 ): Promise<string | null> {
   if (!subAreaId) return null;

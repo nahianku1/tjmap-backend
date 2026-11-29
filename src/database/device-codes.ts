@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import type { DatabaseService } from './database.service';
+import type { QueryExecutor } from './database.service';
 
 export type DeviceKind = 'tj' | 'olt' | 'onu';
 
@@ -30,7 +30,7 @@ export function locationLabel(row: DeviceLocation): string {
  * being updated so re-saving an unchanged code does not conflict with itself.
  */
 export async function assertDeviceCodeAvailable(
-  db: DatabaseService,
+  db: QueryExecutor,
   code: string,
   excludeId?: string,
 ): Promise<void> {

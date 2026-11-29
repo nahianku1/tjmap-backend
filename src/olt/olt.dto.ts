@@ -19,6 +19,7 @@ import {
 } from 'class-validator';
 
 export const ETHERNET_SPEEDS = ['1G', '10G', '40G', '100G'] as const;
+export const OLT_TYPES = ['gpon', 'epon', 'xg_pon', 'xgs_pon', 'combo'] as const;
 
 export class PonPortDto {
   @IsString()
@@ -79,9 +80,14 @@ export class CreateOltDto {
   code?: string;
 
   @IsOptional()
+  @IsIn(OLT_TYPES)
+  oltType?: (typeof OLT_TYPES)[number];
+
+  @IsOptional()
+  @ValidateIf((_object, value) => value !== null)
   @IsString()
-  @MaxLength(30)
-  oltType?: string;
+  @MaxLength(60)
+  brand?: string | null;
 
   /** Primary PON port. Derived from the first `ponPorts` entry when that list is sent. */
   @IsOptional()
@@ -151,9 +157,14 @@ export class UpdateOltDto {
   code?: string;
 
   @IsOptional()
+  @IsIn(OLT_TYPES)
+  oltType?: (typeof OLT_TYPES)[number];
+
+  @IsOptional()
+  @ValidateIf((_object, value) => value !== null)
   @IsString()
-  @MaxLength(30)
-  oltType?: string;
+  @MaxLength(60)
+  brand?: string | null;
 
   @IsOptional()
   @ValidateIf((_object, value) => value !== null)

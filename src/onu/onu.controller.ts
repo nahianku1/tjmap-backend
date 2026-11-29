@@ -22,7 +22,7 @@ export class OnuController {
   constructor(private readonly onus: OnuService) {}
 
   @Get()
-  list(@Query('areaId') areaId?: string) {
+  list(@Query('areaId', new ParseUUIDPipe({ optional: true })) areaId?: string) {
     return this.onus.list(areaId);
   }
 

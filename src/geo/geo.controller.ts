@@ -67,7 +67,7 @@ export class GeoController {
   }
 
   @Get('areas')
-  listAreas(@Query('districtId') districtId?: string) {
+  listAreas(@Query('districtId', new ParseUUIDPipe({ optional: true })) districtId?: string) {
     return this.geo.listAreas(districtId);
   }
 
@@ -100,7 +100,7 @@ export class GeoController {
   }
 
   @Get('sub-areas')
-  listSubAreas(@Query('areaId') areaId?: string) {
+  listSubAreas(@Query('areaId', new ParseUUIDPipe({ optional: true })) areaId?: string) {
     return this.geo.listSubAreas(areaId);
   }
 

@@ -2,16 +2,29 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { Pool, QueryResultRow } from 'pg';
 import { config } from '../config';
 
+export interface QueryExecutor {
+  query<T extends QueryResultRow = QueryResultRow>(
+    text: string,
+    params?: unknown[],
+  ): Promise<T[]>;
+}
+
 @Injectable()
-export class DatabaseService implements OnModuleInit, OnModuleDestroy {
+export class DatabaseService implements OnModuleInit, OnModuleDestroy, QueryExecutor {
   private readonly logger = new Logger(DatabaseService.name);
   private readonly pool = new Pool({
     connectionString: config.dbUrl,
     ssl: { rejectUnauthorized: false },
-    max: 5,
+    max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 15_000,
   });
+
+  constructor() {
+    this.pool.on('error', (error) => {
+      this.logger.error(`Unexpected PostgreSQL pool error: ${error.message}`);
+    });
+  }
 
   async onModuleInit(): Promise<void> {
     const { rows } = await this.pool.query<{ version: string }>('SELECT version()');
@@ -48,6 +61,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       ALTER TABLE olts ADD COLUMN IF NOT EXISTS sub_area_id uuid REFERENCES sub_areas(id) ON DELETE SET NULL;
       CREATE INDEX IF NOT EXISTS olts_sub_area_idx ON olts (sub_area_id);
       ALTER TABLE olts ADD COLUMN IF NOT EXISTS olt_type text NOT NULL DEFAULT 'gpon';
+      ALTER TABLE olts ADD COLUMN IF NOT EXISTS brand text;
 
       CREATE TABLE IF NOT EXISTS onus (
         id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -169,23 +183,52 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       ALTER TABLE tj_links ALTER COLUMN connection_loss_db SET DEFAULT 0.2;
       -- Optional per-link colour drawn on the map; null keeps the default styling.
       ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS color text;
+      -- Multi-tube cables record how many cores each tube carries, in cable order.
+      ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS tube_sizes jsonb NOT NULL DEFAULT '[]'::jsonb;
 
       ALTER TABLE onus ADD COLUMN IF NOT EXISTS pon_type text NOT NULL DEFAULT 'gpon';
       ALTER TABLE onus ADD COLUMN IF NOT EXISTS onu_class text NOT NULL DEFAULT 'B+';
 
       -- Two devices can be joined by several fibres, so a device pair is no
-      -- longer unique; each span is identified by its own fibre ID, which is
-      -- unique across the whole network.
+      -- longer unique. A fibre ID labels the cable, and one cable is often
+      -- drawn as several links, so the same ID may repeat on many links.
       DROP INDEX IF EXISTS tj_links_pair_unique;
 
-      -- Index once the data is clean; legacy duplicate rows skip it.
-      DO $$
-      BEGIN
-        CREATE UNIQUE INDEX IF NOT EXISTS tj_links_fibre_id_unique
-          ON tj_links (lower(fibre_id)) WHERE fibre_id IS NOT NULL AND fibre_id <> '';
-      EXCEPTION WHEN unique_violation THEN
-        RAISE NOTICE 'tj_links_fibre_id_unique not created: existing duplicate fibre IDs';
-      END $$;
+      ALTER TABLE tj_links ADD COLUMN IF NOT EXISTS area_id uuid REFERENCES areas(id) ON DELETE SET NULL;
+      CREATE INDEX IF NOT EXISTS tj_links_area_idx ON tj_links (area_id);
+
+      -- Rows saved before the link stored its own area take it from the
+      -- sub-area it is filed under, or from the devices the span joins.
+      UPDATE tj_links l
+         SET area_id = scope.area_id
+        FROM (
+          SELECT link.id,
+                 COALESCE(sa.area_id, f.area_id, fo.area_id, fu.area_id,
+                          t.area_id, o.area_id, ou.area_id) AS area_id
+            FROM tj_links link
+            LEFT JOIN sub_areas sa ON sa.id = link.sub_area_id
+            LEFT JOIN tjs f ON f.id = link.from_tj_id
+            LEFT JOIN olts fo ON fo.id = link.from_olt_id
+            LEFT JOIN onus fu ON fu.id = link.from_onu_id
+            LEFT JOIN tjs t ON t.id = link.to_tj_id
+            LEFT JOIN olts o ON o.id = link.to_olt_id
+            LEFT JOIN onus ou ON ou.id = link.to_onu_id
+        ) scope
+       WHERE l.id = scope.id
+         AND l.area_id IS NULL
+         AND scope.area_id IS NOT NULL;
+
+      -- A fibre ID never has to be unique, not even inside one area/sub-area:
+      -- the same cable is drawn as several links. Older installs enforced a
+      -- global or a per-area/sub-area index, so both are dropped here.
+      DROP INDEX IF EXISTS tj_links_fibre_id_unique;
+      DROP INDEX IF EXISTS tj_links_fibre_id_scoped_unique;
+
+      -- Hot lookup indexes for device-code checks, VLAN pool checks, link status filtering, and token pruning.
+      CREATE INDEX IF NOT EXISTS onus_username_lower_idx ON onus (lower(username));
+      CREATE INDEX IF NOT EXISTS onus_vlan_idx ON onus (vlan_id) WHERE vlan_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS tj_links_status_idx ON tj_links (status);
+      CREATE INDEX IF NOT EXISTS refresh_tokens_expires_idx ON refresh_tokens (expires_at);
     `);
   }
 
@@ -199,5 +242,29 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   ): Promise<T[]> {
     const result = await this.pool.query<T>(text, params);
     return result.rows;
+  }
+
+  async transaction<T>(fn: (tx: QueryExecutor) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const executor: QueryExecutor = {
+        async query<R extends QueryResultRow = QueryResultRow>(
+          text: string,
+          params: unknown[] = [],
+        ): Promise<R[]> {
+          const result = await client.query<R>(text, params);
+          return result.rows;
+        },
+      };
+      const value = await fn(executor);
+      await client.query('COMMIT');
+      return value;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 }

@@ -236,11 +236,13 @@ export class OnuService {
   }
 
   async remove(id: string) {
-    const links = await linksTouching(this.db, 'onu', id);
-    const rows = await this.db.query<{ id: string }>('DELETE FROM onus WHERE id = $1 RETURNING id', [id]);
-    if (rows.length === 0) throw new NotFoundException('ONU not found');
-    await releaseDeletedLinkCores(this.db, links, id);
-    return { ok: true, id };
+    return this.db.transaction(async (tx) => {
+      const links = await linksTouching(tx, 'onu', id);
+      const rows = await tx.query<{ id: string }>('DELETE FROM onus WHERE id = $1 RETURNING id', [id]);
+      if (rows.length === 0) throw new NotFoundException('ONU not found');
+      await releaseDeletedLinkCores(tx, links, id);
+      return { ok: true, id };
+    });
   }
 
   /**

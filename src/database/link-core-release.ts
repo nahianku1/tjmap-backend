@@ -1,4 +1,4 @@
-import { DatabaseService } from './database.service';
+import type { QueryExecutor } from './database.service';
 
 export type DeviceKind = 'tj' | 'olt' | 'onu';
 
@@ -20,7 +20,7 @@ const DEVICE_COLUMNS: Record<DeviceKind, [string, string]> = {
 
 /** Links that will cascade-delete together with a device. */
 export async function linksTouching(
-  db: DatabaseService,
+  db: QueryExecutor,
   kind: DeviceKind,
   deviceId: string,
 ): Promise<DeviceLinkRow[]> {
@@ -62,7 +62,7 @@ function releaseSplitterOutputs(
 }
 
 async function freeEndpointCores(
-  db: DatabaseService,
+  db: QueryExecutor,
   table: 'tjs' | 'onus',
   ids: string[],
   linkIds: Set<string>,
@@ -131,7 +131,7 @@ async function freeEndpointCores(
  * no cleanup. Call after the device row is gone (cascade removed the links).
  */
 export async function releaseDeletedLinkCores(
-  db: DatabaseService,
+  db: QueryExecutor,
   links: DeviceLinkRow[],
   deletedDeviceId: string,
 ) {
@@ -142,12 +142,12 @@ export async function releaseDeletedLinkCores(
  * Frees every port held by links deleted independently of their endpoints,
  * e.g. when a sub-area is removed and its links go with it.
  */
-export async function releaseLinkCores(db: DatabaseService, links: DeviceLinkRow[]) {
+export async function releaseLinkCores(db: QueryExecutor, links: DeviceLinkRow[]) {
   await freeLinkCores(db, links, new Set());
 }
 
 async function freeLinkCores(
-  db: DatabaseService,
+  db: QueryExecutor,
   links: DeviceLinkRow[],
   skipDeviceIds: Set<string>,
 ) {

@@ -1,10 +1,9 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
-import { assertSubArea } from '../database/placement';
+import { DatabaseService, type QueryExecutor } from '../database/database.service';
+import { resolvePlacement } from '../database/placement';
 import { ONU_PORT_LABEL } from '../onu/onu.dto';
 import { assertPonAssignment } from '../olt/pon-capacity';
 import { syncOnuPonVlan } from '../onu/vlan-pool';
-import { locationLabel } from '../database/device-codes';
 import { CreateLinkDto, LinkCoreDto, UpdateLinkDto } from './tj.dto';
 
 type EndpointKind = 'tj' | 'olt' | 'onu';
@@ -16,6 +15,7 @@ interface Endpoint {
   name: string | null;
   lat: number;
   lng: number;
+  area_id: string | null;
 }
 
 export interface LinkPathPoint {
@@ -41,7 +41,7 @@ function normaliseLoss(value: unknown): number {
   return Math.round(Math.min(Math.max(loss, 0), 99) * 100) / 100;
 }
 
-interface LinkRow {
+export interface LinkRow {
   id: string;
   from_tj_id: string | null;
   from_olt_id: string | null;
@@ -63,7 +63,9 @@ interface LinkRow {
   from_core_label: string | null;
   to_core_label: string | null;
   cores: unknown;
+  tube_sizes: unknown;
   path: unknown;
+  area_id: string | null;
   sub_area_id: string | null;
   sub_area_name: string | null;
   status: string;
@@ -140,7 +142,7 @@ const CORE_COLORS = [
   '#f97316',
 ];
 
-const LINK_SELECT = `
+export const LINK_SELECT = `
   SELECT l.id, l.from_tj_id, l.from_olt_id, l.from_onu_id,
          l.to_tj_id, l.to_olt_id, l.to_onu_id,
          COALESCE(f.code, fo.code, fu.username) AS from_code,
@@ -152,8 +154,8 @@ const LINK_SELECT = `
          ST_Y(COALESCE(t.location, o.location, ou.location)::geometry) AS to_lat,
          ST_X(COALESCE(t.location, o.location, ou.location)::geometry) AS to_lng,
          l.fibre_id, l.cable_type, l.core_count, l.from_core_label, l.to_core_label,
-         l.cores, l.path, l.status, l.length_m,
-         l.sub_area_id, sa.name AS sub_area_name,
+         l.cores, l.tube_sizes, l.path, l.status, l.length_m,
+         l.area_id, l.sub_area_id, sa.name AS sub_area_name,
          l.attenuation_db_per_km, l.splice_count, l.connection_loss_db, l.color,
          l.notes, l.created_at, l.updated_at
   FROM tj_links l
@@ -198,6 +200,24 @@ function normaliseCores(
   });
 }
 
+const MAX_TUBES = 12;
+
+/**
+ * Reads the per-tube core counts of a multi-tube cable. A grouping that no
+ * longer adds up to the cable's strand count is dropped, so the read side falls
+ * back to whole 12-core tubes instead of showing a partial tube.
+ */
+function normaliseTubeSizes(raw: unknown, coreCount: number): number[] {
+  if (!Array.isArray(raw)) return [];
+  const sizes = raw
+    .slice(0, MAX_TUBES)
+    .map((value) => Math.round(Number(value)))
+    .filter((size) => Number.isFinite(size) && size > 0);
+  if (sizes.length === 0) return [];
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  return total === coreCount ? sizes : [];
+}
+
 function parseStoredCores(value: unknown): LinkCore[] {
   if (!Array.isArray(value)) return [];
   return value.map((item, index) => {
@@ -221,7 +241,7 @@ function parseStoredCores(value: unknown): LinkCore[] {
  * matches wherever the device now sits — for drags, dialog edits and API calls.
  */
 export async function shiftLinkPathsForDevice(
-  db: DatabaseService,
+  db: QueryExecutor,
   endpoint: { kind: EndpointKind; id: string },
   dLat: number,
   dLng: number,
@@ -290,175 +310,227 @@ export class LinkService {
   }
 
   async create(dto: CreateLinkDto, userId: string) {
-    const from = await this.resolveEndpoint(dto.fromTjId, dto.fromOltId, dto.fromOnuId, 'from');
-    const to = await this.resolveEndpoint(dto.toTjId, dto.toOltId, dto.toOnuId, 'to');
-    this.assertDistinct(from, to);
+    return this.db.transaction(async (tx) => {
+      const from = await this.resolveEndpoint(tx, dto.fromTjId, dto.fromOltId, dto.fromOnuId, 'from');
+      const to = await this.resolveEndpoint(tx, dto.toTjId, dto.toOltId, dto.toOnuId, 'to');
+      this.assertDistinct(from, to);
 
-    const cores = normaliseCores(dto.cores, dto.coreCount ?? dto.cores?.length ?? 4, dto.fromCoreLabel, dto.toCoreLabel);
-    const primaryFrom = cores.find((core) => core.fromCoreLabel)?.fromCoreLabel ?? null;
-    const primaryTo = cores.find((core) => core.toCoreLabel)?.toCoreLabel ?? null;
-    const path = normalisePath(dto.path);
-    const lengthM = routeLengthMeters(from.lat, from.lng, to.lat, to.lng, path);
-    const subAreaId = await assertSubArea(this.db, dto.subAreaId);
-    // A subscriber needs a matching PON technology and a free ONU slot on the
-    // port this span lands on.
-    await this.assertPonCapacity(from, to, cores);
-    await this.assertFibreIdAvailable(dto.fibreId.trim());
+      const cores = normaliseCores(dto.cores, dto.coreCount ?? dto.cores?.length ?? 4, dto.fromCoreLabel, dto.toCoreLabel);
+      const primaryFrom = cores.find((core) => core.fromCoreLabel)?.fromCoreLabel ?? null;
+      const primaryTo = cores.find((core) => core.toCoreLabel)?.toCoreLabel ?? null;
+      const path = normalisePath(dto.path);
+      const lengthM = routeLengthMeters(from.lat, from.lng, to.lat, to.lng, path);
+      const placement = await resolvePlacement(tx, null, dto.subAreaId);
+      const subAreaId = placement.subAreaId;
+      // A span filed on the area map takes the area of the devices it joins.
+      const areaId = placement.areaId ?? from.area_id ?? to.area_id ?? null;
+      // A subscriber needs a matching PON technology and a free ONU slot on the
+      // port this span lands on.
+      await this.assertPonCapacity(tx, from, to, cores);
 
-    const rows = await this.db.query<{ id: string }>(
-      `INSERT INTO tj_links (from_tj_id, from_olt_id, from_onu_id,
-                             to_tj_id, to_olt_id, to_onu_id,
-                             fibre_id, cable_type, core_count, from_core_label, to_core_label,
-                             cores, status, notes, created_by, path, length_m,
-                             attenuation_db_per_km, splice_count, connection_loss_db, color,
-                             sub_area_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15,
-               $16::jsonb, $17, $18, $19, $20, $21, $22)
-       RETURNING id`,
-      [
-        from.kind === 'tj' ? from.id : null,
-        from.kind === 'olt' ? from.id : null,
-        from.kind === 'onu' ? from.id : null,
-        to.kind === 'tj' ? to.id : null,
-        to.kind === 'olt' ? to.id : null,
-        to.kind === 'onu' ? to.id : null,
-        dto.fibreId.trim(),
-        dto.cableType?.trim() || null,
-        cores.length,
-        primaryFrom,
-        primaryTo,
-        JSON.stringify(cores),
-        dto.status ?? 'active',
-        dto.notes?.trim() || null,
-        userId,
-        JSON.stringify(path),
-        lengthM,
-        dto.attenuationDbPerKm ?? 0.5,
-        dto.spliceCount ?? 2,
-        dto.connectionLossDb ?? 0.2,
-        dto.color ?? null,
-        subAreaId,
-      ],
-    );
+      const rows = await tx.query<{ id: string }>(
+        `INSERT INTO tj_links (from_tj_id, from_olt_id, from_onu_id,
+                               to_tj_id, to_olt_id, to_onu_id,
+                               fibre_id, cable_type, core_count, from_core_label, to_core_label,
+                               cores, tube_sizes, status, notes, created_by, path, length_m,
+                               attenuation_db_per_km, splice_count, connection_loss_db, color,
+                               sub_area_id, area_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15,
+                 $16, $17::jsonb, $18, $19, $20, $21, $22, $23, $24)
+         RETURNING id`,
+        [
+          from.kind === 'tj' ? from.id : null,
+          from.kind === 'olt' ? from.id : null,
+          from.kind === 'onu' ? from.id : null,
+          to.kind === 'tj' ? to.id : null,
+          to.kind === 'olt' ? to.id : null,
+          to.kind === 'onu' ? to.id : null,
+          dto.fibreId.trim(),
+          dto.cableType?.trim() || null,
+          cores.length,
+          primaryFrom,
+          primaryTo,
+          JSON.stringify(cores),
+          JSON.stringify(normaliseTubeSizes(dto.tubeSizes, cores.length)),
+          dto.status ?? 'active',
+          dto.notes?.trim() || null,
+          userId,
+          JSON.stringify(path),
+          lengthM,
+          dto.attenuationDbPerKm ?? 0.5,
+          dto.spliceCount ?? 2,
+          dto.connectionLossDb ?? 0.2,
+          dto.color ?? null,
+          subAreaId,
+          areaId,
+        ],
+      );
 
-    await this.syncDeviceCores(rows[0].id, from, cores.map((core) => core.fromCoreLabel));
-    await this.syncDeviceCores(rows[0].id, to, cores.map((core) => core.toCoreLabel));
-    await this.syncOnuCores(rows[0].id, from, cores.map((core) => core.fromCoreLabel));
-    await this.syncOnuCores(rows[0].id, to, cores.map((core) => core.toCoreLabel));
-    await this.syncTjUserFibres(rows[0].id, from, to, cores);
-    // Patching a drop cable provisions the subscriber: the OLT hands it a VLAN.
-    await this.provisionOnuVlan(from);
-    await this.provisionOnuVlan(to);
-    return this.get(rows[0].id);
+      const createdId = rows[0].id;
+      await this.syncDeviceCores(tx, createdId, from, cores.map((core) => core.fromCoreLabel));
+      await this.syncDeviceCores(tx, createdId, to, cores.map((core) => core.toCoreLabel));
+      await this.syncOnuCores(tx, createdId, from, cores.map((core) => core.fromCoreLabel));
+      await this.syncOnuCores(tx, createdId, to, cores.map((core) => core.toCoreLabel));
+      await this.syncTjUserFibres(tx, createdId, from, to, cores, []);
+      // Patching a drop cable provisions the subscriber: the OLT hands it a VLAN.
+      await this.provisionOnuVlan(tx, from);
+      await this.provisionOnuVlan(tx, to);
+
+      const created = await tx.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [createdId]);
+      return mapLinkRow(created[0]);
+    });
   }
 
   async update(id: string, dto: UpdateLinkDto) {
-    const current = await this.db.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [id]);
-    if (current.length === 0) throw new NotFoundException('Fibre link not found');
-    const row = current[0];
-    const from = await this.endpointForRow(row, 'from');
-    const to = await this.endpointForRow(row, 'to');
+    return this.db.transaction(async (tx) => {
+      const current = await tx.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [id]);
+      if (current.length === 0) throw new NotFoundException('Fibre link not found');
+      const row = current[0];
+      const from = await this.endpointForRow(tx, row, 'from');
+      const to = await this.endpointForRow(tx, row, 'to');
 
-    const cores =
-      dto.cores !== undefined || dto.coreCount !== undefined
-        ? normaliseCores(
-            dto.cores,
-            dto.coreCount ?? row.core_count,
-            row.from_core_label,
-            row.to_core_label,
-          )
-        : parseStoredCores(row.cores);
+      const existingCores = parseStoredCores(row.cores);
+      let cores: LinkCore[];
+      if (dto.cores !== undefined || dto.coreCount !== undefined) {
+        cores = normaliseCores(
+          dto.cores,
+          dto.coreCount ?? row.core_count,
+          dto.fromCoreLabel !== undefined ? dto.fromCoreLabel : row.from_core_label,
+          dto.toCoreLabel !== undefined ? dto.toCoreLabel : row.to_core_label,
+        );
+      } else if (dto.fromCoreLabel !== undefined || dto.toCoreLabel !== undefined) {
+        const nextFrom = dto.fromCoreLabel !== undefined ? dto.fromCoreLabel?.trim() || null : row.from_core_label;
+        const nextTo = dto.toCoreLabel !== undefined ? dto.toCoreLabel?.trim() || null : row.to_core_label;
+        cores =
+          existingCores.length > 0
+            ? existingCores.map((core, index) =>
+                index === 0
+                  ? {
+                      ...core,
+                      fromCoreLabel: nextFrom,
+                      toCoreLabel: nextTo,
+                      status: nextFrom && nextTo ? 'connected' : 'free',
+                    }
+                  : core,
+              )
+            : normaliseCores(undefined, row.core_count || 1, nextFrom, nextTo);
+      } else {
+        cores = existingCores;
+      }
 
-    const path = dto.path !== undefined ? normalisePath(dto.path) : normalisePath(row.path);
-    const lengthM = routeLengthMeters(from.lat, from.lng, to.lat, to.lng, path);
-    const subAreaId =
-      dto.subAreaId !== undefined ? await assertSubArea(this.db, dto.subAreaId) : row.sub_area_id;
-    // Re-patching an ONU must still leave its PON port within its ONU limit.
-    await this.assertPonCapacity(from, to, cores, id);
-    const fibreId = dto.fibreId?.trim() ?? row.fibre_id;
-    await this.assertFibreIdAvailable(fibreId, id);
+      const path = dto.path !== undefined ? normalisePath(dto.path) : normalisePath(row.path);
+      const lengthM = routeLengthMeters(from.lat, from.lng, to.lat, to.lng, path);
+      const placement = await resolvePlacement(
+        tx,
+        null,
+        dto.subAreaId !== undefined ? dto.subAreaId : row.sub_area_id,
+      );
+      const subAreaId = placement.subAreaId;
+      const areaId = placement.areaId ?? row.area_id ?? from.area_id ?? to.area_id ?? null;
+      // Re-patching an ONU must still leave its PON port within its ONU limit.
+      await this.assertPonCapacity(tx, from, to, cores, id);
+      const fibreId = dto.fibreId?.trim() || row.fibre_id;
 
-    await this.db.query(
-      `UPDATE tj_links SET
-         fibre_id = $2,
-         cable_type = $3,
-         core_count = $4,
-         from_core_label = $5,
-         to_core_label = $6,
-         cores = $7::jsonb,
-         status = $8,
-         notes = $9,
-         path = $10::jsonb,
-         length_m = $11,
-         attenuation_db_per_km = $12,
-         splice_count = $13,
-         connection_loss_db = $14,
-         color = $15,
-         sub_area_id = $16,
-         updated_at = now()
-       WHERE id = $1`,
-      [
-        id,
-        fibreId,
-        dto.cableType !== undefined ? dto.cableType?.trim() || null : row.cable_type,
-        cores.length,
-        cores.find((core) => core.fromCoreLabel)?.fromCoreLabel ?? null,
-        cores.find((core) => core.toCoreLabel)?.toCoreLabel ?? null,
-        JSON.stringify(cores),
-        dto.status ?? row.status,
-        dto.notes !== undefined ? dto.notes?.trim() || null : row.notes,
-        JSON.stringify(path),
-        lengthM,
-        dto.attenuationDbPerKm ?? row.attenuation_db_per_km ?? 0.5,
-        dto.spliceCount ?? row.splice_count ?? 2,
-        dto.connectionLossDb ?? row.connection_loss_db ?? 0.2,
-        dto.color !== undefined ? dto.color : row.color,
-        subAreaId,
-      ],
-    );
+      await tx.query(
+        `UPDATE tj_links SET
+           fibre_id = $2,
+           cable_type = $3,
+           core_count = $4,
+           from_core_label = $5,
+           to_core_label = $6,
+           cores = $7::jsonb,
+           status = $8,
+           notes = $9,
+           path = $10::jsonb,
+           length_m = $11,
+           attenuation_db_per_km = $12,
+           splice_count = $13,
+           connection_loss_db = $14,
+           color = $15,
+           sub_area_id = $16,
+           tube_sizes = $17::jsonb,
+           area_id = $18,
+           updated_at = now()
+         WHERE id = $1`,
+        [
+          id,
+          fibreId,
+          dto.cableType !== undefined ? dto.cableType?.trim() || null : row.cable_type,
+          cores.length,
+          cores.find((core) => core.fromCoreLabel)?.fromCoreLabel ?? null,
+          cores.find((core) => core.toCoreLabel)?.toCoreLabel ?? null,
+          JSON.stringify(cores),
+          dto.status ?? row.status,
+          dto.notes !== undefined ? dto.notes?.trim() || null : row.notes,
+          JSON.stringify(path),
+          lengthM,
+          dto.attenuationDbPerKm ?? row.attenuation_db_per_km ?? 0.5,
+          dto.spliceCount ?? row.splice_count ?? 2,
+          dto.connectionLossDb ?? row.connection_loss_db ?? 0.2,
+          dto.color !== undefined ? dto.color : row.color,
+          subAreaId,
+          JSON.stringify(
+            dto.tubeSizes !== undefined
+              ? normaliseTubeSizes(dto.tubeSizes, cores.length)
+              : normaliseTubeSizes(row.tube_sizes, cores.length),
+          ),
+          areaId,
+        ],
+      );
 
-    await this.syncDeviceCores(id, from, cores.map((core) => core.fromCoreLabel));
-    await this.syncDeviceCores(id, to, cores.map((core) => core.toCoreLabel));
-    await this.syncOnuCores(id, from, cores.map((core) => core.fromCoreLabel));
-    await this.syncOnuCores(id, to, cores.map((core) => core.toCoreLabel));
-    await this.syncTjUserFibres(id, from, to, cores);
-    await this.provisionOnuVlan(from);
-    await this.provisionOnuVlan(to);
+      await this.syncDeviceCores(tx, id, from, cores.map((core) => core.fromCoreLabel));
+      await this.syncDeviceCores(tx, id, to, cores.map((core) => core.toCoreLabel));
+      await this.syncOnuCores(tx, id, from, cores.map((core) => core.fromCoreLabel));
+      await this.syncOnuCores(tx, id, to, cores.map((core) => core.toCoreLabel));
+      const candidateTjIds = [row.from_tj_id, row.to_tj_id].filter(
+        (tjId): tjId is string => Boolean(tjId),
+      );
+      await this.syncTjUserFibres(tx, id, from, to, cores, candidateTjIds);
+      await this.provisionOnuVlan(tx, from);
+      await this.provisionOnuVlan(tx, to);
 
-    // When the link status changes to/from 'cut', immediately propagate the
-    // down/up state to the connected device cores so they reflect it right away.
-    const newStatus = dto.status ?? row.status;
-    const oldStatus = row.status;
-    if (newStatus !== oldStatus && (newStatus === 'cut' || oldStatus === 'cut')) {
-      const targetCoreStatus = newStatus === 'cut' ? 'damaged' : 'in_use';
-      await this.propagateLinkStatusToCores(id, from, cores.map((c) => c.fromCoreLabel), targetCoreStatus);
-      await this.propagateLinkStatusToCores(id, to, cores.map((c) => c.toCoreLabel), targetCoreStatus);
-    }
+      // When the link status changes to/from 'cut', immediately propagate the
+      // down/up state to the connected device cores so they reflect it right away.
+      const newStatus = dto.status ?? row.status;
+      const oldStatus = row.status;
+      if (newStatus !== oldStatus && (newStatus === 'cut' || oldStatus === 'cut')) {
+        const targetCoreStatus = newStatus === 'cut' ? 'damaged' : 'in_use';
+        await this.propagateLinkStatusToCores(tx, id, from, cores.map((c) => c.fromCoreLabel), targetCoreStatus);
+        await this.propagateLinkStatusToCores(tx, id, to, cores.map((c) => c.toCoreLabel), targetCoreStatus);
+      }
 
-    return this.get(id);
+      const updated = await tx.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [id]);
+      return mapLinkRow(updated[0]);
+    });
   }
 
   async remove(id: string) {
-    const rows = await this.db.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [id]);
-    if (rows.length === 0) throw new NotFoundException('Fibre link not found');
-    const row = rows[0];
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.query<LinkRow>(`${LINK_SELECT} WHERE l.id = $1`, [id]);
+      if (rows.length === 0) throw new NotFoundException('Fibre link not found');
+      const row = rows[0];
 
-    await this.db.query('DELETE FROM tj_links WHERE id = $1', [id]);
+      await tx.query('DELETE FROM tj_links WHERE id = $1', [id]);
 
-    const from = await this.endpointForRow(row, 'from').catch(() => null);
-    const to = await this.endpointForRow(row, 'to').catch(() => null);
-    if (from) await this.syncDeviceCores(id, from, []);
-    if (to) await this.syncDeviceCores(id, to, []);
-    if (from) await this.syncOnuCores(id, from, []);
-    if (to) await this.syncOnuCores(id, to, []);
-    // A dropped ONU may lose its PON port — re-balance its VLAN afterwards.
-    if (from) await this.provisionOnuVlan(from);
-    if (to) await this.provisionOnuVlan(to);
-    await this.removeAutoUserFibres(id);
-    return { ok: true, id };
+      const from = await this.endpointForRow(tx, row, 'from').catch(() => null);
+      const to = await this.endpointForRow(tx, row, 'to').catch(() => null);
+      if (from) await this.syncDeviceCores(tx, id, from, []);
+      if (to) await this.syncDeviceCores(tx, id, to, []);
+      if (from) await this.syncOnuCores(tx, id, from, []);
+      if (to) await this.syncOnuCores(tx, id, to, []);
+      // A dropped ONU may lose its PON port — re-balance its VLAN afterwards.
+      if (from) await this.provisionOnuVlan(tx, from);
+      if (to) await this.provisionOnuVlan(tx, to);
+      const candidateTjIds = [row.from_tj_id, row.to_tj_id].filter(
+        (tjId): tjId is string => Boolean(tjId),
+      );
+      await this.removeAutoUserFibres(tx, id, candidateTjIds);
+      return { ok: true, id };
+    });
   }
 
   private async resolveEndpoint(
+    db: QueryExecutor,
     tjId: string | undefined,
     oltId: string | undefined,
     onuId: string | undefined,
@@ -471,21 +543,21 @@ export class LinkService {
       );
     }
     const endpoint = tjId
-      ? await this.db.query<Endpoint>(
-          `SELECT 'tj'::text AS kind, id, code, name,
+      ? await db.query<Endpoint>(
+                      `SELECT 'tj'::text AS kind, id, code, name, area_id,
                   ST_Y(location::geometry) AS lat, ST_X(location::geometry) AS lng
              FROM tjs WHERE id = $1`,
           [tjId],
         )
       : oltId
-        ? await this.db.query<Endpoint>(
-            `SELECT 'olt'::text AS kind, id, code, name,
+        ? await db.query<Endpoint>(
+            `SELECT 'olt'::text AS kind, id, code, name, area_id,
                     ST_Y(location::geometry) AS lat, ST_X(location::geometry) AS lng
                FROM olts WHERE id = $1`,
             [oltId],
           )
-        : await this.db.query<Endpoint>(
-            `SELECT 'onu'::text AS kind, id, username AS code, fibre_id AS name,
+        : await db.query<Endpoint>(
+            `SELECT 'onu'::text AS kind, id, username AS code, fibre_id AS name, area_id,
                     ST_Y(location::geometry) AS lat, ST_X(location::geometry) AS lng
                FROM onus WHERE id = $1`,
             [onuId],
@@ -509,9 +581,10 @@ export class LinkService {
     };
   }
 
-  private async endpointForRow(row: LinkRow, side: 'from' | 'to'): Promise<Endpoint> {
+  private async endpointForRow(db: QueryExecutor, row: LinkRow, side: 'from' | 'to'): Promise<Endpoint> {
     if (side === 'from') {
       return this.resolveEndpoint(
+        db,
         row.from_tj_id ?? undefined,
         row.from_olt_id ?? undefined,
         row.from_onu_id ?? undefined,
@@ -519,6 +592,7 @@ export class LinkService {
       );
     }
     return this.resolveEndpoint(
+      db,
       row.to_tj_id ?? undefined,
       row.to_olt_id ?? undefined,
       row.to_onu_id ?? undefined,
@@ -532,48 +606,10 @@ export class LinkService {
     }
   }
 
-  /** Every fibre span carries its own ID network-wide; the unique index is the backstop. */
-  private async assertFibreIdAvailable(fibreId: string, excludeLinkId?: string) {
-    if (!fibreId) return;
-    const rows = await this.db.query<{
-      fibre_id: string;
-      from_code: string | null;
-      to_code: string | null;
-      district_name: string | null;
-      area_name: string | null;
-      sub_area_name: string | null;
-    }>(
-      `SELECT l.fibre_id,
-              COALESCE(f.code, fo.code, fu.username) AS from_code,
-              COALESCE(t.code, o.code, ou.username) AS to_code,
-              d.name AS district_name, a.name AS area_name, sa.name AS sub_area_name
-         FROM tj_links l
-         LEFT JOIN tjs f ON f.id = l.from_tj_id
-         LEFT JOIN olts fo ON fo.id = l.from_olt_id
-         LEFT JOIN onus fu ON fu.id = l.from_onu_id
-         LEFT JOIN tjs t ON t.id = l.to_tj_id
-         LEFT JOIN olts o ON o.id = l.to_olt_id
-         LEFT JOIN onus ou ON ou.id = l.to_onu_id
-         LEFT JOIN sub_areas sa ON sa.id = l.sub_area_id
-         LEFT JOIN areas a ON a.id = sa.area_id
-         LEFT JOIN districts d ON d.id = a.district_id
-        WHERE lower(l.fibre_id) = lower($1)
-          AND ($2::uuid IS NULL OR l.id <> $2::uuid)
-        LIMIT 1`,
-      [fibreId, excludeLinkId ?? null],
-    );
-    if (rows.length === 0) return;
-    const other = rows[0];
-    const span = [other.from_code, other.to_code].filter(Boolean).join(' ↔ ');
-    throw new BadRequestException(
-      `Fibre ID "${fibreId}" is already used by link ${other.fibre_id}${span ? ` between ${span}` : ''}${locationLabel(other)}.`,
-    );
-  }
-
   /** An ONU takes the VLAN of the PON port serving it once its drop cable is patched in. */
-  private async provisionOnuVlan(endpoint: Endpoint) {
+  private async provisionOnuVlan(db: QueryExecutor, endpoint: Endpoint) {
     if (endpoint.kind !== 'onu') return;
-    await syncOnuPonVlan(this.db, endpoint.id);
+    await syncOnuPonVlan(db, endpoint.id);
   }
 
   /**
@@ -584,12 +620,13 @@ export class LinkService {
    * within its ONU limit.
    */
   private async assertPonCapacity(
+    db: QueryExecutor,
     from: Endpoint,
     to: Endpoint,
     cores: LinkCore[],
     linkId?: string,
   ) {
-    await assertPonAssignment(this.db, {
+    await assertPonAssignment(db, {
       id: linkId ?? `${from.kind}:${from.id}->${to.kind}:${to.id}`,
       fromTjId: from.kind === 'tj' ? from.id : null,
       fromOltId: from.kind === 'olt' ? from.id : null,
@@ -607,10 +644,15 @@ export class LinkService {
   }
 
   /** Marks the mapped joint cores in use on this link, and frees the ones it no longer carries. */
-  private async syncDeviceCores(linkId: string, endpoint: Endpoint | null, labels: (string | null)[]) {
+  private async syncDeviceCores(
+    db: QueryExecutor,
+    linkId: string,
+    endpoint: Endpoint | null,
+    labels: (string | null)[],
+  ) {
     if (!endpoint || endpoint.kind !== 'tj') return;
     const wanted = new Set(labels.filter((label): label is string => Boolean(label)));
-    const rows = await this.db.query<{
+    const rows = await db.query<{
       cores: unknown;
       output_cores: unknown;
       splitter: unknown;
@@ -667,7 +709,7 @@ export class LinkService {
     }
     if (!cores && !outputCores && !splitter && !splitters) return;
 
-    await this.db.query(
+    await db.query(
       `UPDATE tjs SET cores = $2::jsonb, output_cores = $3::jsonb,
                       splitter = $4::jsonb, splitters = $5::jsonb, updated_at = now()
        WHERE id = $1`,
@@ -685,10 +727,15 @@ export class LinkService {
    * Frees or marks this ONU's single PON input port. Any ONU-side core mapped on
    * this link is that one port, so labels only decide whether it is connected.
    */
-  private async syncOnuCores(linkId: string, endpoint: Endpoint | null, labels: (string | null)[]) {
+  private async syncOnuCores(
+    db: QueryExecutor,
+    linkId: string,
+    endpoint: Endpoint | null,
+    labels: (string | null)[],
+  ) {
     if (!endpoint || endpoint.kind !== 'onu') return;
     const mapped = labels.some(Boolean);
-    const rows = await this.db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [
+    const rows = await db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [
       endpoint.id,
     ]);
     if (rows.length === 0) return;
@@ -705,7 +752,7 @@ export class LinkService {
         ? [port(String(owner.status ?? 'in_use'), String(owner.connectedLinkId))]
         : [port('free')];
     if (JSON.stringify(next) === JSON.stringify(list)) return;
-    await this.db.query('UPDATE onus SET cores = $2::jsonb, updated_at = now() WHERE id = $1', [
+    await db.query('UPDATE onus SET cores = $2::jsonb, updated_at = now() WHERE id = $1', [
       endpoint.id,
       JSON.stringify(next),
     ]);
@@ -718,6 +765,7 @@ export class LinkService {
    * 'in_use'. Only cores that are already owned by this link are touched.
    */
   private async propagateLinkStatusToCores(
+    db: QueryExecutor,
     linkId: string,
     endpoint: Endpoint | null,
     labels: (string | null)[],
@@ -728,7 +776,7 @@ export class LinkService {
     if (wanted.size === 0) return;
 
     if (endpoint.kind === 'tj') {
-      const rows = await this.db.query<{
+      const rows = await db.query<{
         cores: unknown;
         output_cores: unknown;
         splitter: unknown;
@@ -781,7 +829,7 @@ export class LinkService {
         if (!changed) splitters = null;
       }
       if (!cores && !outputCores && !splitter && !splitters) return;
-      await this.db.query(
+      await db.query(
         `UPDATE tjs SET cores = $2::jsonb, output_cores = $3::jsonb,
                         splitter = $4::jsonb, splitters = $5::jsonb, updated_at = now()
          WHERE id = $1`,
@@ -797,12 +845,12 @@ export class LinkService {
     }
 
     if (endpoint.kind === 'onu') {
-      const rows = await this.db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [endpoint.id]);
+      const rows = await db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [endpoint.id]);
       if (rows.length === 0) return;
       const list = Array.isArray(rows[0].cores) ? (rows[0].cores as Record<string, unknown>[]) : [];
       const owned = list.find((core) => core.connectedLinkId === linkId);
       if (!owned || owned.status === coreStatus) return;
-      await this.db.query('UPDATE onus SET cores = $2::jsonb, updated_at = now() WHERE id = $1', [
+      await db.query('UPDATE onus SET cores = $2::jsonb, updated_at = now() WHERE id = $1', [
         endpoint.id,
         JSON.stringify([{ label: ONU_PORT_LABEL, status: coreStatus, connectedLinkId: linkId }]),
       ]);
@@ -815,7 +863,14 @@ export class LinkService {
    * ONU cores the link carries. Fibres created here are owned by the link
    * (id prefix `uf-link-<linkId>-`) and are dropped when it stops carrying them.
    */
-  private async syncTjUserFibres(linkId: string, from: Endpoint, to: Endpoint, cores: LinkCore[]) {
+  private async syncTjUserFibres(
+    db: QueryExecutor,
+    linkId: string,
+    from: Endpoint,
+    to: Endpoint,
+    cores: LinkCore[],
+    previousTjIds: string[],
+  ) {
     const prefix = `uf-link-${linkId}-`;
     const pairs: { tj: Endpoint; onu: Endpoint; tjSide: 'from' | 'to' }[] = [];
     if (from.kind === 'tj' && to.kind === 'onu') pairs.push({ tj: from, onu: to, tjSide: 'from' });
@@ -823,7 +878,7 @@ export class LinkService {
 
     const touched = new Set<string>();
     for (const { tj, onu, tjSide } of pairs) {
-      const tjRows = await this.db.query<{ splitter: unknown; splitters: unknown; user_fibres: unknown }>(
+      const tjRows = await db.query<{ splitter: unknown; splitters: unknown; user_fibres: unknown }>(
         'SELECT splitter, splitters, user_fibres FROM tjs WHERE id = $1',
         [tj.id],
       );
@@ -867,7 +922,7 @@ export class LinkService {
       );
 
       if (groups.size > 0) {
-        const onuRows = await this.db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [
+        const onuRows = await db.query<{ cores: unknown }>('SELECT cores FROM onus WHERE id = $1', [
           onu.id,
         ]);
         const onuCoreByLabel = new Map<string, { label?: string; color?: string }>();
@@ -923,49 +978,31 @@ export class LinkService {
       }
 
       if (JSON.stringify(next) === JSON.stringify(existing)) continue;
-      await this.db.query('UPDATE tjs SET user_fibres = $2::jsonb, updated_at = now() WHERE id = $1', [
+      await db.query('UPDATE tjs SET user_fibres = $2::jsonb, updated_at = now() WHERE id = $1', [
         tj.id,
         JSON.stringify(next),
       ]);
     }
 
-    // Joints that still hold this link's fibres but no longer carry them.
-    const staleRows = await this.db.query<{ id: string; user_fibres: unknown }>(
-      `SELECT id, user_fibres FROM tjs
-        WHERE EXISTS (
-          SELECT 1 FROM jsonb_array_elements(user_fibres) fibre
-          WHERE fibre->>'id' LIKE $1
-        )`,
-      [`${prefix}%`],
-    );
-    for (const row of staleRows) {
-      if (touched.has(row.id)) continue;
-      const list = Array.isArray(row.user_fibres) ? (row.user_fibres as Record<string, unknown>[]) : [];
-      const next = list.filter((fibre) => !String(fibre.id ?? '').startsWith(prefix));
-      if (next.length === list.length) continue;
-      await this.db.query('UPDATE tjs SET user_fibres = $2::jsonb, updated_at = now() WHERE id = $1', [
-        row.id,
-        JSON.stringify(next),
-      ]);
-    }
+    // Joints that still hold this link's fibres (e.g. previous endpoint TJ) but no longer carry them.
+    const staleIds = [...new Set(previousTjIds)].filter((tjId) => !touched.has(tjId));
+    if (staleIds.length === 0) return;
+    await this.removeAutoUserFibres(db, linkId, staleIds);
   }
 
-  /** Drops the user fibres a link auto-created, on every joint that holds them. */
-  private async removeAutoUserFibres(linkId: string) {
+  /** Drops the user fibres a link auto-created, on the candidate joints that held them. */
+  private async removeAutoUserFibres(db: QueryExecutor, linkId: string, candidateTjIds: string[]) {
+    if (candidateTjIds.length === 0) return;
     const prefix = `uf-link-${linkId}-`;
-    const rows = await this.db.query<{ id: string; user_fibres: unknown }>(
-      `SELECT id, user_fibres FROM tjs
-        WHERE EXISTS (
-          SELECT 1 FROM jsonb_array_elements(user_fibres) fibre
-          WHERE fibre->>'id' LIKE $1
-        )`,
-      [`${prefix}%`],
+    const rows = await db.query<{ id: string; user_fibres: unknown }>(
+      'SELECT id, user_fibres FROM tjs WHERE id = ANY($1::uuid[])',
+      [candidateTjIds],
     );
     for (const row of rows) {
       const list = Array.isArray(row.user_fibres) ? (row.user_fibres as Record<string, unknown>[]) : [];
       const next = list.filter((fibre) => !String(fibre.id ?? '').startsWith(prefix));
       if (next.length === list.length) continue;
-      await this.db.query('UPDATE tjs SET user_fibres = $2::jsonb, updated_at = now() WHERE id = $1', [
+      await db.query('UPDATE tjs SET user_fibres = $2::jsonb, updated_at = now() WHERE id = $1', [
         row.id,
         JSON.stringify(next),
       ]);
@@ -973,6 +1010,12 @@ export class LinkService {
   }
 
   private mapLink(row: LinkRow) {
+    return mapLinkRow(row);
+  }
+}
+
+export function mapLinkRow(row: LinkRow) {
+    const cores = parseStoredCores(row.cores);
     return {
       id: row.id,
       fromKind: (row.from_olt_id ? 'olt' : row.from_onu_id ? 'onu' : 'tj') as EndpointKind,
@@ -994,10 +1037,12 @@ export class LinkService {
       fibreId: row.fibre_id,
       cableType: row.cable_type,
       coreCount: row.core_count,
+      tubeSizes: normaliseTubeSizes(row.tube_sizes, cores.length),
       fromCoreLabel: row.from_core_label ?? null,
       toCoreLabel: row.to_core_label ?? null,
-      cores: parseStoredCores(row.cores),
+      cores,
       path: normalisePath(row.path),
+      areaId: row.area_id,
       subAreaId: row.sub_area_id,
       subAreaName: row.sub_area_name,
       status: row.status,
@@ -1019,5 +1064,4 @@ export class LinkService {
       createdAt: new Date(row.created_at).toISOString(),
       updatedAt: new Date(row.updated_at).toISOString(),
     };
-  }
 }

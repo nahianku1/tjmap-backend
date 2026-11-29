@@ -613,6 +613,16 @@ export class CreateLinkDto {
   @Type(() => LinkCoreDto)
   cores?: LinkCoreDto[];
 
+  /** Cores carried by each tube of a multi-tube cable, in cable order. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @Type(() => Number)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(288, { each: true })
+  tubeSizes?: number[];
+
   /** Hand-drawn duct route between the endpoints (intermediate waypoints only). */
   @IsOptional()
   @IsArray()
@@ -697,6 +707,16 @@ export class UpdateLinkDto {
   @ValidateNested({ each: true })
   @Type(() => LinkCoreDto)
   cores?: LinkCoreDto[];
+
+  /** Cores carried by each tube of a multi-tube cable, in cable order. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @Type(() => Number)
+  @IsInt({ each: true })
+  @Min(1, { each: true })
+  @Max(288, { each: true })
+  tubeSizes?: number[];
 
   /** Replaces the drawn route; an empty array restores the straight span. */
   @IsOptional()

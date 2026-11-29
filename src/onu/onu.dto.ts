@@ -7,7 +7,9 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
+  Min,
   MinLength,
   ValidateIf,
 } from 'class-validator';
@@ -34,10 +36,13 @@ export class CreateOnuDto {
   @MaxLength(40, { message: 'MAC address must be at most 40 characters.' })
   macAddress?: string;
 
-  /** 1–4094, or null for an untagged subscriber. Range-checked in the service. */
+  /** 1–4094, or null for an untagged subscriber. */
   @IsOptional()
   @ValidateIf((_object, value) => value !== null)
+  @Type(() => Number)
   @IsInt()
+  @Min(1)
+  @Max(4094)
   vlanId?: number | null;
 
   /** Drop cable feeding the ONU. Optional; taken from the connected link when one exists. */
@@ -93,7 +98,10 @@ export class UpdateOnuDto {
 
   @IsOptional()
   @ValidateIf((_object, value) => value !== null)
+  @Type(() => Number)
   @IsInt()
+  @Min(1)
+  @Max(4094)
   vlanId?: number | null;
 
   @IsOptional()

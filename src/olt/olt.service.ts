@@ -34,6 +34,7 @@ interface OltRow {
   code: string;
   name: string;
   olt_type: string | null;
+  brand: string | null;
   pon_port: string | null;
   uplink_port: string | null;
   pon_ports: unknown;
@@ -54,7 +55,7 @@ interface OltRow {
 }
 
 const OLT_SELECT = `
-  SELECT o.id, o.code, o.name, o.olt_type, o.pon_port, o.uplink_port,
+  SELECT o.id, o.code, o.name, o.olt_type, o.brand, o.pon_port, o.uplink_port,
          o.pon_ports, o.ethernet_ports, o.fibre_id, o.notes,
          o.area_id, a.name AS area_name, a.district_id, d.name AS district_name,
          o.sub_area_id, sa.name AS sub_area_name,
@@ -216,6 +217,7 @@ export class OltService {
     this.assertLocation(dto.lat, dto.lng);
 
     const oltType = dto.oltType?.trim() || 'gpon';
+    const brand = dto.brand?.trim() || null;
     const ponPorts = normalisePonPorts(dto.ponPorts);
     const ethernetPorts = normaliseEthernetPorts(dto.ethernetPorts);
     await assertPortVlansAvailable(this.db, portVlanIds(ponPorts, ethernetPorts));
@@ -228,16 +230,17 @@ export class OltService {
 
     const rows = await guardDuplicate(
       this.db.query<{ id: string }>(
-        `INSERT INTO olts (code, name, olt_type, pon_port, uplink_port, pon_ports, ethernet_ports, fibre_id, notes, area_id, location, created_by, sub_area_id)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10,
-                 CASE WHEN $11::double precision IS NULL THEN NULL
-                      ELSE ST_SetSRID(ST_MakePoint($12, $11), 4326)::geography END,
-                 $13, $14)
+        `INSERT INTO olts (code, name, olt_type, brand, pon_port, uplink_port, pon_ports, ethernet_ports, fibre_id, notes, area_id, location, created_by, sub_area_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9, $10, $11,
+                 CASE WHEN $12::double precision IS NULL THEN NULL
+                      ELSE ST_SetSRID(ST_MakePoint($13, $12), 4326)::geography END,
+                 $14, $15)
          RETURNING id`,
         [
           oltCode,
           dto.name.trim(),
           oltType,
+          brand,
           primaryPon,
           uplinkPort,
           JSON.stringify(ponPorts),
@@ -269,6 +272,7 @@ export class OltService {
     const lng = dto.lng ?? existing.lng;
 
     const oltType = dto.oltType !== undefined ? dto.oltType.trim() || 'gpon' : existing.oltType;
+    const brand = dto.brand !== undefined ? dto.brand?.trim() || null : existing.brand;
     const ponPorts = dto.ponPorts !== undefined ? normalisePonPorts(dto.ponPorts) : existing.ponPorts;
     const ethernetPorts =
       dto.ethernetPorts !== undefined ? normaliseEthernetPorts(dto.ethernetPorts) : existing.ethernetPorts;
@@ -294,16 +298,17 @@ export class OltService {
            code = $2,
            name = $3,
            olt_type = $4,
-           pon_port = $5,
-           uplink_port = $6,
-           pon_ports = $7::jsonb,
-           ethernet_ports = $8::jsonb,
-           fibre_id = $9,
-           notes = $10,
-           area_id = $11,
-           location = CASE WHEN $12::double precision IS NULL THEN NULL
-                           ELSE ST_SetSRID(ST_MakePoint($13, $12), 4326)::geography END,
-           sub_area_id = $14,
+           brand = $5,
+           pon_port = $6,
+           uplink_port = $7,
+           pon_ports = $8::jsonb,
+           ethernet_ports = $9::jsonb,
+           fibre_id = $10,
+           notes = $11,
+           area_id = $12,
+           location = CASE WHEN $13::double precision IS NULL THEN NULL
+                           ELSE ST_SetSRID(ST_MakePoint($14, $13), 4326)::geography END,
+           sub_area_id = $15,
            updated_at = now()
          WHERE id = $1
          RETURNING id`,
@@ -312,6 +317,7 @@ export class OltService {
           oltCode,
           dto.name?.trim() || existing.name,
           oltType,
+          brand,
           primaryPon,
           uplinkPort,
           JSON.stringify(ponPorts),
@@ -344,11 +350,13 @@ export class OltService {
 
 
   async remove(id: string) {
-    const links = await linksTouching(this.db, 'olt', id);
-    const rows = await this.db.query<{ id: string }>('DELETE FROM olts WHERE id = $1 RETURNING id', [id]);
-    if (rows.length === 0) throw new NotFoundException('OLT not found');
-    await releaseDeletedLinkCores(this.db, links, id);
-    return { ok: true, id };
+    return this.db.transaction(async (tx) => {
+      const links = await linksTouching(tx, 'olt', id);
+      const rows = await tx.query<{ id: string }>('DELETE FROM olts WHERE id = $1 RETURNING id', [id]);
+      if (rows.length === 0) throw new NotFoundException('OLT not found');
+      await releaseDeletedLinkCores(tx, links, id);
+      return { ok: true, id };
+    });
   }
 
   private assertLocation(lat?: number, lng?: number) {
@@ -367,10 +375,12 @@ export class OltService {
     const inherited = used.get('') ?? 0;
     // GPON-class ports carry 128 subscribers, EPON ports 64; a full port takes no more.
     const capacity = ponOnuCapacity(row.olt_type);
+    const primaryLabel = row.pon_port?.trim().toLowerCase() ?? '';
     const ponPorts = normalisePonPorts(row.pon_ports).map((port) => {
-      const explicit = used.get(port.label.trim().toLowerCase()) ?? 0;
-      const joints = explicit + (row.pon_port && port.label === row.pon_port ? inherited : 0);
-      const onuCount = onus.get(port.label.trim().toLowerCase()) ?? 0;
+      const normalizedLabel = port.label.trim().toLowerCase();
+      const explicit = used.get(normalizedLabel) ?? 0;
+      const joints = explicit + (primaryLabel && normalizedLabel === primaryLabel ? inherited : 0);
+      const onuCount = onus.get(normalizedLabel) ?? 0;
       return {
         ...port,
         joints,
@@ -390,6 +400,7 @@ export class OltService {
       code: row.code,
       name: row.name,
       oltType: row.olt_type || 'gpon',
+      brand: row.brand ?? null,
       ponPort: row.pon_port,
       uplinkPort: row.uplink_port,
       ponPorts,
